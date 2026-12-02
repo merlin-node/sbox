@@ -51,6 +51,13 @@ IPC_BIN="/usr/local/lib/sb-ipchange"
 IPC_SERVICE="/etc/systemd/system/sb-ipchange.service"
 IPC_TIMER="/etc/systemd/system/sb-ipchange.timer"
 
+# ---- 节点流量限额 (nftables quota) ----
+QT_CONF="${SB_DIR}/quota.json"
+QT_BIN="/usr/local/lib/sb-quota"
+QT_SERVICE="/etc/systemd/system/sb-quota.service"
+QT_SYNC_SERVICE="/etc/systemd/system/sb-quota-sync.service"
+QT_TIMER="/etc/systemd/system/sb-quota-sync.timer"
+
 msg()  { echo -e "${GREEN}[*]${NC} $*"; }
 warn() { echo -e "${YELLOW}[!]${NC} $*"; }
 err()  { echo -e "${RED}[x]${NC} $*"; }
@@ -113,7 +120,7 @@ install_deps() {
     msg "安装依赖..."
     apt-get update -y >/dev/null 2>&1
     apt-get install -y curl wget jq tar openssl ca-certificates \
-        uuid-runtime iproute2 util-linux vnstat >/dev/null 2>&1
+        uuid-runtime iproute2 util-linux vnstat nftables >/dev/null 2>&1
     systemctl enable vnstat >/dev/null 2>&1 || true
     systemctl start vnstat >/dev/null 2>&1 || true
     # 容器（LXC/OpenVZ）没有改系统时间的权限，chrony 起不来，装了也没用
@@ -1699,6 +1706,7 @@ delete_node() {
         has_ib=$(jq -r ".[${idx}].extra.inbound != null" "$SB_NODES")
         json_edit "$SB_NODES" --argjson i "$idx" 'del(.[$i])' || { pause; continue; }
         [[ -n "$unit" ]] && snell_remove_unit "$unit" "$tag"
+        qt_refresh del "$tag"
         if [[ "$has_ib" == "true" ]]; then
             rebuild_config
             restart_sb && ok "已删除 ${remark}"
@@ -1850,6 +1858,7 @@ modify_port() {
     else
         snell_sync_idx "$idx" && ok "端口已改为 ${new}"
     fi
+    qt_refresh apply
     sleep 1
 }
 # =============================================================================
@@ -4142,6 +4151,381 @@ menu_ip_strategy() {
 # =============================================================================
 # 流量统计
 # =============================================================================
+# =============================================================================
+# 节点流量限额：nftables 内核 quota 逐包计量，到量立即断流；定时器存盘 + 按月重置
+# =============================================================================
+qt_write_engine() {
+    ddns_put "$QT_BIN" 700 <<'SB_QUOTA_ENGINE'
+#!/usr/bin/env bash
+# sb-quota —— 节点流量限额引擎，由 sb 脚本生成，手动修改会在下次启动 sb 时被覆盖。
+# 原理: nftables 命名 quota 在内核里逐包计量，到量那一刻起立即丢包（计量方向）；
+#       本程序定时把内核计数存盘、按月重置，并把到量节点的端口双向封禁。
+# 用法: sb-quota apply | sync | save
+#       sb-quota set <tag> <字节数> <both|in|out> <重置日 0-31>   (0 = 不自动重置)
+#       sb-quota reset <tag> | del <tag>
+set -o pipefail
+umask 077
+
+CONF="/etc/sing-box/quota.json"
+NODES="/etc/sing-box/nodes.json"
+TABLE="sbquota"
+
+die() { printf '错误: %s\n' "$*" >&2; exit 1; }
+command -v nft >/dev/null 2>&1 || die "缺少 nft (apt install nftables)"
+command -v jq  >/dev/null 2>&1 || die "缺少 jq"
+
+CMD="${1:-sync}"; (( $# )) && shift
+exec 9>/run/sb-quota.lock && flock -w 60 9 || die "等待锁超时"
+
+S='{"nodes":{}}'
+[[ -s "$CONF" ]] && { S=$(jq -c '.nodes //= {}' "$CONF") || die "${CONF} 不是合法 JSON"; }
+N='[]'
+[[ -s "$NODES" ]] && N=$(jq -c '.' "$NODES" 2>/dev/null || echo '[]')
+
+# 内核计数 → 状态（表不存在时跳过，保留上次存盘值）
+snapshot() {
+    local k; k=$(nft -j list table inet "$TABLE" 2>/dev/null) || return 0
+    S=$(jq -c --argjson k "$k" '
+        ([$k.nftables[] | .quota   // empty | {key: .name, value: .used }] | from_entries) as $q
+      | ([$k.nftables[] | .counter // empty | {key: .name, value: .bytes}] | from_entries) as $c
+      | .nodes |= with_entries((.key | gsub("[^A-Za-z0-9]"; "_")) as $id | .value |= (
+            (if $q["q_" + $id] != null then .used = ([$q["q_" + $id], .limit] | min) else . end)
+          | (if $c["i_" + $id] != null then .in  = $c["i_" + $id] else . end)
+          | (if $c["o_" + $id] != null then .out = $c["o_" + $id] else . end)))' <<<"$S") \
+        || die "读取内核计数失败"
+}
+
+# 某月天数: dim 年 月
+dim() { date -d "$1-$2-01 +1 month -1 day" +%-d; }
+
+# 输出 "本周期起点 下次重置日"；重置日大于当月天数时取月末
+period() {
+    local D="$1" y m d e py pm ny nm
+    read -r y m d < <(date +'%Y %-m %-d')
+    e=$(dim "$y" "$m"); (( D < e )) && e=$D
+    if (( d >= e )); then
+        ny=$y; nm=$((m + 1)); (( nm > 12 )) && { nm=1; ny=$((y + 1)); }
+        local s; s=$(printf '%04d-%02d-%02d' "$y" "$m" "$e")
+        e=$(dim "$ny" "$nm"); (( D < e )) && e=$D
+        printf '%s %04d-%02d-%02d\n' "$s" "$ny" "$nm" "$e"
+    else
+        py=$y; pm=$((m - 1)); (( pm < 1 )) && { pm=12; py=$((y - 1)); }
+        local n; n=$(printf '%04d-%02d-%02d' "$y" "$m" "$e")
+        e=$(dim "$py" "$pm"); (( D < e )) && e=$D
+        printf '%04d-%02d-%02d %s\n' "$py" "$pm" "$e" "$n"
+    fi
+}
+
+# 节点已删除的限额条目清掉；跨入新周期的清零
+housekeep() {
+    local tag D cur start next
+    S=$(jq -c --argjson n "$N" '($n | map({key: .tag, value: true}) | from_entries) as $t
+        | .nodes |= with_entries(select($t[.key]))' <<<"$S")
+    while IFS=$'\t' read -r tag D cur; do
+        [[ -n "$tag" ]] || continue
+        read -r start next < <(period "$D")
+        if [[ "$cur" != "$start" ]]; then
+            S=$(jq -c --arg t "$tag" --arg s "$start" --arg n "$next" \
+                '.nodes[$t] |= (.used = 0 | .in = 0 | .out = 0 | .period = $s | .next_reset = $n)' <<<"$S")
+            echo "[${tag}] 进入新周期 ${start}，用量清零"
+        fi
+    done < <(jq -r '.nodes | to_entries[] | select((.value.reset_day // 0) > 0)
+                    | [.key, .value.reset_day, (.value.period // "")] | @tsv' <<<"$S")
+    # 到量 → 标记停用；额度调高或清零后自动恢复
+    S=$(jq -c '.nodes |= map_values(.exhausted = ((.used // 0) >= .limit))' <<<"$S")
+}
+
+# 生成 nft 规则；$1=1 时所有用量写 0，用来算"结构指纹"（只有结构变了才需要重载）
+ruleset() {
+    jq -r --argjson n "$N" --arg T "$TABLE" --arg fp "${2:-}" --argjson z "$1" '
+        ($n | map({key: .tag, value: ([.port, .extra.udp_port] | map(select(type == "number")) | unique)})
+            | from_entries) as $P
+      | [ .nodes | to_entries[] | select((($P[.key] // []) | length) > 0)
+          | {id: (.key | gsub("[^A-Za-z0-9]"; "_")), P: $P[.key],
+             ports: ($P[.key] | map(tostring) | join(", ")),
+             mode: (.value.mode // "both"), limit: .value.limit, ex: (.value.exhausted == true),
+             used: (if $z == 1 then 0 else ([.value.used // 0, .value.limit] | min) end),
+             in:   (if $z == 1 then 0 else (.value.in  // 0) end),
+             out:  (if $z == 1 then 0 else (.value.out // 0) end)} ] as $L
+      | if ($L | length) == 0 then empty else
+        ([$L[] | select(.ex) | .P[]] | unique | map(tostring) | join(", ")) as $blk
+      | "table inet \($T) {",
+        (if $fp != "" then "  comment \"\($fp)\"" else empty end),
+        "  set blocked { type inet_service;" + (if $blk != "" then " elements = { \($blk) };" else "" end) + " }",
+        ($L[] | "  quota q_\(.id) { over \(.limit) bytes used \(.used) bytes }",
+                "  counter i_\(.id) { packets 0 bytes \(.in) }",
+                "  counter o_\(.id) { packets 0 bytes \(.out) }"),
+        "  chain input {",
+        "    type filter hook input priority filter - 10; policy accept;",
+        "    iif \"lo\" return",
+        "    meta l4proto { tcp, udp } th dport @blocked drop",
+        ($L[] | (if .mode != "out" then "    meta l4proto { tcp, udp } th dport { \(.ports) } quota name \"q_\(.id)\" drop" else empty end),
+                "    meta l4proto { tcp, udp } th dport { \(.ports) } counter name \"i_\(.id)\""),
+        "  }",
+        "  chain output {",
+        "    type filter hook output priority filter - 10; policy accept;",
+        "    oif \"lo\" return",
+        "    meta l4proto { tcp, udp } th sport @blocked drop",
+        ($L[] | (if .mode != "in" then "    meta l4proto { tcp, udp } th sport { \(.ports) } quota name \"q_\(.id)\" drop" else empty end),
+                "    meta l4proto { tcp, udp } th sport { \(.ports) } counter name \"o_\(.id)\""),
+        "  }",
+        "}"
+        end' <<<"$S"
+}
+
+# 结构有变化 / 表被别人清掉 → 原子重载；force=1 时无条件重载
+load() {
+    local force="${1:-0}" fp cur f
+    fp="sb-$(ruleset 1 | md5sum | cut -c1-16)"
+    if [[ "$fp" == "sb-$(printf '' | md5sum | cut -c1-16)" ]]; then
+        nft delete table inet "$TABLE" 2>/dev/null; return 0
+    fi
+    cur=$(nft -j list table inet "$TABLE" 2>/dev/null | jq -r '.nftables[] | .table? // empty | .comment // empty')
+    (( force )) || [[ "$cur" != "$fp" ]] || return 0
+    f=$(mktemp) || die "mktemp 失败"
+    { echo "table inet ${TABLE} {}"; echo "delete table inet ${TABLE}"; ruleset 0 "$fp"; } > "$f"
+    if ! nft -f "$f"; then
+        mv -f "$f" /run/sb-quota.bad.nft
+        die "nftables 规则加载失败（内核不支持或容器无权限），规则见 /run/sb-quota.bad.nft"
+    fi
+    rm -f "$f"
+}
+
+save() {
+    local tmp; tmp=$(mktemp "${CONF}.XXXXXX") || die "无法写入 ${CONF}"
+    jq '.' <<<"$S" > "$tmp" && mv -f "$tmp" "$CONF" || { rm -f "$tmp"; die "写入 ${CONF} 失败"; }
+}
+
+snapshot
+case "$CMD" in
+    sync)  housekeep; load 0 ;;
+    apply) housekeep; load 1 ;;
+    save)  ;;
+    set)
+        tag="$1" limit="$2" mode="$3" day="$4"
+        jq -e --arg t "$tag" 'any(.[]; .tag == $t)' <<<"$N" >/dev/null || die "节点不存在: ${tag}"
+        [[ "$limit" =~ ^[0-9]+$ ]] && (( limit > 0 )) || die "额度无效"
+        [[ "$mode" =~ ^(both|in|out)$ ]] || die "计量方向无效"
+        [[ "$day" =~ ^[0-9]+$ ]] && (( day <= 31 )) || die "重置日无效"
+        start="" next=""
+        (( day > 0 )) && read -r start next < <(period "$day")
+        # 改额度不清零已用量；第一次设置从 0 开始计
+        S=$(jq -c --arg t "$tag" --argjson l "$limit" --arg m "$mode" --argjson d "$day" \
+                  --arg s "$start" --arg n "$next" '
+            .nodes[$t] = ((.nodes[$t] // {used: 0, in: 0, out: 0})
+                          + {limit: $l, mode: $m, reset_day: $d, period: $s, next_reset: $n})' <<<"$S")
+        housekeep; load 1 ;;
+    reset)
+        S=$(jq -c --arg t "$1" 'if .nodes[$t] then .nodes[$t] += {used: 0, in: 0, out: 0} else . end' <<<"$S")
+        housekeep; load 1 ;;
+    del)
+        S=$(jq -c --arg t "$1" 'del(.nodes[$t])' <<<"$S")
+        housekeep; load 1 ;;
+    *) die "未知命令: ${CMD}" ;;
+esac
+save
+SB_QUOTA_ENGINE
+}
+
+qt_write_units() {
+    local rc=1
+    ddns_put "$QT_SERVICE" 644 <<EOF && rc=0
+[Unit]
+Description=sing-box node traffic quota (managed by sb)
+After=nftables.service
+PartOf=nftables.service
+Before=sing-box.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${QT_BIN} apply
+ExecStop=${QT_BIN} save
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    ddns_put "$QT_SYNC_SERVICE" 644 <<EOF && rc=0
+[Unit]
+Description=sing-box node traffic quota sync (managed by sb)
+
+[Service]
+Type=oneshot
+ExecStart=${QT_BIN} sync
+EOF
+    ddns_put "$QT_TIMER" 644 <<EOF && rc=0
+[Unit]
+Description=Sync sing-box node traffic quota every 30s
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+    return $rc
+}
+
+# 部署引擎 + 单元（幂等）
+qt_deploy() {
+    if ! command -v nft >/dev/null 2>&1; then
+        msg "安装 nftables..."
+        apt-get install -y nftables >/dev/null 2>&1
+        command -v nft >/dev/null 2>&1 || { err "nftables 安装失败"; return 1; }
+    fi
+    qt_write_engine
+    qt_write_units && systemctl daemon-reload
+    systemctl enable sb-quota.service >/dev/null 2>&1
+    systemctl is-active --quiet sb-quota-sync.timer \
+        || systemctl enable --now sb-quota-sync.timer >/dev/null 2>&1
+    return 0
+}
+
+qt_bootstrap() { [[ -f "$QT_CONF" ]] && qt_deploy; return 0; }
+
+qt_remove() {
+    systemctl disable --now sb-quota-sync.timer >/dev/null 2>&1
+    systemctl disable --now sb-quota.service >/dev/null 2>&1
+    nft delete table inet sbquota 2>/dev/null
+    rm -f "$QT_BIN" "$QT_SERVICE" "$QT_SYNC_SERVICE" "$QT_TIMER" "$QT_CONF"
+}
+
+# 有限额配置时才调用引擎（删节点 / 改端口后刷新规则）
+qt_refresh() {
+    [[ -x "$QT_BIN" && -f "$QT_CONF" ]] || return 0
+    "$QT_BIN" "$@" >/dev/null || warn "流量限额规则刷新失败，可在 q 菜单查看"
+}
+
+# 字节 → 易读（1024 进制）
+qt_human() {
+    awk -v b="${1:-0}" 'BEGIN { split("B K M G T P", u, " "); i = 1
+        while (b >= 1024 && i < 6) { b /= 1024; i++ }
+        if (i == 1) printf "%dB", b; else printf "%.2f%s", b, u[i] }'
+}
+
+# "100G" / "1.5T" / "800M" / 纯数字(按 G) → 字节；无效返回 1
+qt_parse_size() {
+    local v="${1^^}"; v="${v// /}"; v="${v%B}"; v="${v%I}"
+    [[ "$v" =~ ^([0-9]+(\.[0-9]+)?)([MGT]?)$ ]] || return 1
+    local n="${BASH_REMATCH[1]}" u="${BASH_REMATCH[3]:-G}" p
+    case "$u" in M) p=2 ;; G) p=3 ;; T) p=4 ;; esac
+    awk -v n="$n" -v p="$p" 'BEGIN { b = n * 1024 ^ p; if (b < 1048576) exit 1; printf "%.0f", b }'
+}
+
+# 用量概览：只列出设置了限额的节点
+qt_overview() {
+    local n
+    n=$(jq '.nodes | length' "$QT_CONF" 2>/dev/null || echo 0)
+    if (( n == 0 )); then
+        warn "还没有节点设置限额"
+        return
+    fi
+    printf "  ${BOLD}%-18s %-6s %-6s %-22s %-6s %-11s %s${NC}\n" "节点" "端口" "方向" "已用 / 额度" "比例" "下次清零" "状态"
+    local remark port mode used limit nr ex pct st
+    while IFS=$'\t' read -r remark port mode used limit nr ex; do
+        pct=$(awk -v u="$used" -v l="$limit" 'BEGIN { printf "%.1f%%", (l > 0 ? u * 100 / l : 0) }')
+        case "$mode" in in) mode="上行" ;; out) mode="下行" ;; *) mode="双向" ;; esac
+        if [[ "$ex" == "true" ]]; then st="${RED}已用尽·停用${NC}"; else st="${GREEN}正常${NC}"; fi
+        printf "  %-18s %-6s %-6s %-22s %-6s %-11s %b\n" "${remark:0:18}" "$port" "$mode" \
+            "$(qt_human "$used") / $(qt_human "$limit")" "$pct" "${nr:-不重置}" "$st"
+    done < <(jq -r --slurpfile n "$SB_NODES" '
+        ($n[0] | map({key: .tag, value: .}) | from_entries) as $N
+        | .nodes | to_entries[] | select($N[.key])
+        | [$N[.key].remark, $N[.key].port, (.value.mode // "both"), (.value.used // 0), .value.limit,
+           (.value.next_reset // ""), (.value.exhausted == true)] | map(tostring) | @tsv' "$QT_CONF")
+}
+
+# 选择节点 → tag（stdout）；show_all=1 列出全部节点，否则只列已限额的
+qt_pick_node() {
+    local show_all="$1" i=0 c tag remark port lim
+    local -a tags=()
+    while IFS=$'\t' read -r tag remark port lim; do
+        [[ "$show_all" == 1 || -n "$lim" ]] || continue
+        i=$((i+1)); tags+=("$tag")
+        printf "  %d) %-22s 端口 %-6s %s\n" "$i" "$remark" "$port" "${lim:+[限额 $(qt_human "$lim")]}" >&2
+    done < <(jq -r --slurpfile q <(cat "$QT_CONF" 2>/dev/null || echo '{}') \
+        '.[] | [.tag, .remark, .port, ($q[0].nodes[.tag].limit // "")] | map(tostring) | @tsv' "$SB_NODES")
+    (( i > 0 )) || { err "没有可选的节点" >&2; return 1; }
+    echo "  0) 返回" >&2
+    read -rp "$(echo -e "${CYAN}请选择 [0-${i}]: ${NC}")" c
+    [[ "$c" =~ ^[0-9]+$ ]] && (( c >= 1 && c <= i )) || return 1
+    echo "${tags[$((c-1))]}"
+}
+
+qt_set() {
+    clear; show_banner
+    sec "设置 / 修改节点限额"
+    local tag size bytes m mode day cur
+    tag=$(qt_pick_node 1) || return
+    cur=$(jq -r --arg t "$tag" '.nodes[$t] // empty | "\(.limit) \(.mode) \(.reset_day)"' "$QT_CONF" 2>/dev/null)
+    echo
+    read -rp "$(echo -e "${CYAN}流量额度 (如 100G / 1.5T / 800M，纯数字按 G，1G=1024M): ${NC}")" size
+    bytes=$(qt_parse_size "$size") || { err "额度格式无效 (最小 1M)"; pause; return; }
+    echo
+    echo "计量方向 (只统计客户端 ↔ 本节点这一段):"
+    echo "  1) 双向合计  上传 + 下载 (默认)"
+    echo "  2) 仅下行    服务器 → 客户端 (用户下载)"
+    echo "  3) 仅上行    客户端 → 服务器 (用户上传)"
+    read -rp "$(echo -e "${CYAN}请选择 [1-3]: ${NC}")" m
+    case "${m:-1}" in 1) mode=both ;; 2) mode=out ;; 3) mode=in ;; *) err "无效选择"; pause; return ;; esac
+    read -rp "$(echo -e "${CYAN}每月几号自动清零 (1-31，0=不自动清零) [默认 1]: ${NC}")" day
+    day="${day:-1}"
+    [[ "$day" =~ ^[0-9]+$ ]] && (( day <= 31 )) || { err "重置日无效"; pause; return; }
+
+    qt_deploy || { pause; return; }
+    [[ -f "$QT_CONF" ]] || echo '{"nodes":{}}' > "$QT_CONF"
+    if "$QT_BIN" set "$tag" "$bytes" "$mode" "$day" >/dev/null; then
+        systemctl start sb-quota.service >/dev/null 2>&1
+        ok "已设置 $(qt_human "$bytes")$([[ -n "$cur" ]] && echo "（已用量保留，调高额度可恢复已停用的节点）")"
+    fi
+    pause
+}
+
+qt_reset() {
+    clear; show_banner
+    sec "清零已用流量 (并恢复节点)"
+    local tag; tag=$(qt_pick_node 0) || return
+    "$QT_BIN" reset "$tag" >/dev/null && ok "已清零"
+    pause
+}
+
+qt_del() {
+    clear; show_banner
+    sec "取消节点限额"
+    local tag; tag=$(qt_pick_node 0) || return
+    "$QT_BIN" del "$tag" >/dev/null && ok "已取消限额，节点恢复不限量"
+    pause
+}
+
+menu_quota() {
+    while :; do
+        clear; show_banner
+        sec "节点流量限额"
+        # 先把内核里的最新计数读出来再显示
+        [[ -x "$QT_BIN" && -f "$QT_CONF" ]] && "$QT_BIN" sync >/dev/null 2>&1
+        qt_overview
+        hr
+        echo "  1) 设置 / 修改限额"
+        echo "  2) 清零已用流量"
+        echo "  3) 取消限额"
+        echo "  r) 刷新"
+        echo "  0) 返回上一页"
+        hr
+        local c
+        read -rp "$(echo -e "${CYAN}请选择 [0-3/r]: ${NC}")" c
+        case "$c" in
+            1) qt_set ;;
+            2) [[ -x "$QT_BIN" ]] && qt_reset ;;
+            3) [[ -x "$QT_BIN" ]] && qt_del ;;
+            r|R) ;;
+            0|"") return ;;
+            *) err "无效"; sleep 1 ;;
+        esac
+    done
+}
+
 menu_traffic() {
     while :; do
         clear; show_banner
@@ -4319,6 +4703,7 @@ do_uninstall() {
         fi
     fi
     snell_uninstall_all
+    qt_remove
     systemctl stop sing-box 2>/dev/null
     systemctl disable sing-box 2>/dev/null
     rm -f "$SB_SERVICE"
@@ -4382,6 +4767,8 @@ main_menu() {
         echo
         echo "  7. 配置流量使用情况"
         echo
+        echo "  q. 节点流量限额 (到量自动停用)"
+        echo
         echo "  8. sing-box 管理"
         echo
         echo "  9. 脚本管理"
@@ -4390,7 +4777,7 @@ main_menu() {
         echo
         hr
         local c
-        read -rp "$(echo -e "${CYAN}请输入选项 [0-9/c/d/i]: ${NC}")" c
+        read -rp "$(echo -e "${CYAN}请输入选项 [0-9/c/d/i/q]: ${NC}")" c
         case "$c" in
             1) menu_add ;;
             2) modify_node ;;
@@ -4402,6 +4789,7 @@ main_menu() {
             i|I) ipc_menu ;;
             6) menu_ip_strategy ;;
             7) menu_traffic ;;
+            q|Q) menu_quota ;;
             8) menu_singbox ;;
             9) menu_script ;;
             0|"") clear; exit 0 ;;
@@ -4465,6 +4853,7 @@ main() {
         setup_logrotate
         ddns_bootstrap || true
         ipc_bootstrap || true
+        qt_bootstrap || true
         # 服务端 systemd 单元缺失则补上（仅当存在服务端配置时才需要它运行）
         [[ -f "$SB_SERVICE" ]] || setup_service
         # 若已有服务端节点但 config 丢失，重建一次
